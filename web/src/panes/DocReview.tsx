@@ -298,7 +298,9 @@ function ChangesView() {
 
 // ---- review bar -------------------------------------------------------------------
 function ReviewBar({ onGeneral }: { onGeneral: (scope: 'doc' | 'change') => void }) {
-  const { comments, rounds, session, file } = useStore();
+  const { comments, rounds, session, file, repo, checkout } = useStore();
+  // review rounds run in the main tab; a worktree tab only builds and verifies
+  const inWorktreeTab = !!repo && checkout !== repo;
   const drafts = comments.filter((c) => c.status === 'draft');
   const toCheck = comments.filter((c) => TO_CHECK.has(c.status));
   const running = rounds.find((r) => r.status === 'running');
@@ -316,7 +318,9 @@ function ReviewBar({ onGeneral }: { onGeneral: (scope: 'doc' | 'change') => void
           <CheckCheck size={14} /> {toCheck.length} to check · resolve addressed
         </button>
       )}
-      {running?.stopReason && session?.status !== 'busy' ? (
+      {inWorktreeTab ? (
+        <span className="text-[12px] text-muted" title="Review rounds run with the main tab's agent">Send the review from the main tab</span>
+      ) : running?.stopReason && session?.status !== 'busy' ? (
         // the review turn stopped early (refusal, error, limits): edits made on Continue still count
         <span className="flex flex-wrap items-center gap-2 text-[13px]">
           <span className="text-warn" title="The verdicts and diff will be collected when the agent finishes">Revision stopped ({running.stopReason.replace(/_/g, ' ')})</span>
@@ -361,7 +365,9 @@ function BranchBanner({ change }: { change: string }) {
 
 // ---- pane ---------------------------------------------------------------------------
 export function DocReview() {
-  const { repo, repos, roots, reposLoaded, changes, change, file, rounds, agents, agent, comments, browse, specs, content, schemas, openspecVersion } = useStore();
+  const { repo, repos, roots, reposLoaded, changes, change, file, rounds, agents, agent, comments, browse, specs, content, schemas, openspecVersion, checkout } = useStore();
+  // Commit and Create branch are main-tab actions: code in a worktree is committed from your git client
+  const inWorktreeTab = !!repo && checkout !== repo;
   const [general, setGeneral] = useState<'doc' | 'change' | null>(null);
   const [schemaOpen, setSchemaOpen] = useState(false);
   const v1 = !!openspecVersion && Number(openspecVersion.split('.')[0]) < 2;
@@ -432,8 +438,8 @@ export function DocReview() {
               <Button size="sm" variant="ghost" onClick={() => setSchemaOpen(true)}
                 title="This change has no artifacts yet, so its workflow schema can still change"><Layers size={13} /> Change schema</Button>
             )}
-            <CommitButton key={c.name} what={c.name}
-              defaultMessage={c.stage === 'applying' || c.stage === 'done' ? `Update ${c.name} tasks and artifacts` : `Spec for ${c.name}: proposal, specs, design and tasks`} />
+            {!inWorktreeTab && <CommitButton key={c.name} what={c.name}
+              defaultMessage={c.stage === 'applying' || c.stage === 'done' ? `Update ${c.name} tasks and artifacts` : `Spec for ${c.name}: proposal, specs, design and tasks`} />}
           </span>
         </div>
         <div className="mt-2 flex gap-0.5 overflow-x-auto">
@@ -448,7 +454,7 @@ export function DocReview() {
           ))}
         </div>
       </header>
-      <BranchBanner change={c.name} />
+      {!inWorktreeTab && <BranchBanner change={c.name} />}
       <ValidationPanel c={c} />
       <StalePanel key={`${repo}:${c.name}`} c={c} />
 

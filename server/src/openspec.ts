@@ -204,6 +204,12 @@ export function nextTask(tasksMd: string): string | null {
   return m ? m[1].replace(/`/g, '').replace(/\*\*/g, '').trim().slice(0, 200) : null;
 }
 
+/** Checked and total "- [ ]" / "- [x]" items in tasks.md. */
+export function taskCounts(tasksMd: string): { completed: number; total: number } {
+  const boxes = [...tasksMd.matchAll(/^\s*[-*]\s+\[([ xX])\]\s+/gm)];
+  return { completed: boxes.filter((m) => m[1] !== ' ').length, total: boxes.length };
+}
+
 export async function listChanges(
   repoAbs: string,
   commentsFor: (change: string) => ReviewComment[],
@@ -238,7 +244,7 @@ export async function listChanges(
     const canRetarget = !!schema && entries.every((e) => e.name.startsWith('.') || e.name === 'README.md');
     return {
       ...base, schema, handoff: kindOf(schema) === 'handoff', canRetarget,
-      files, openComments: open, stage: stageOf(base, open, reviewed), validation: validation.get(c.name) ?? null, stale, nextTask: next,
+      files, openComments: open, stage: stageOf(base, open, reviewed), validation: validation.get(c.name) ?? null, stale, nextTask: next, worktree: null,
     };
   });
 }

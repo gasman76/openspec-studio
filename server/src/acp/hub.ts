@@ -237,7 +237,7 @@ export class AgentSession {
         res = await this.conn.agent.request('session/new', { cwd: this.cwd, mcpServers: [] });
         this.sessionId = res.sessionId;
         sessions.set(this.repo, this.agent.id, this.sessionId!);
-        events.clear(this.repo);
+        events.clearTranscript(this.repo);
         this.emit({ kind: 'notice', level: 'info', text: `New ${this.agent.label} session started.` });
       } else {
         this.emit({ kind: 'notice', level: 'info', text: `Resumed ${this.agent.label} session.` });

@@ -65,8 +65,10 @@ Studio runs one agent session per repo, in the repo's own checkout. While a chan
   - `server/src/git.ts`: new actions, each confirmed by you and logged: create a **worktree** (plus the exclude entry), remove a **worktree**, delete a merged branch. Also new read-only queries: list worktrees, and check whether a branch has been merged into the **base branch**.
   - `server/src/acp/hub.ts`: goes from one session per repo to one per checkout (the repo or a **worktree**).
   - `server/src/workspace.ts`: maps a **worktree** path to its repo. Worktrees never appear as separate repos.
-  - `server/src/index.ts`: subscriptions, file watching and lifecycle routing per checkout.
-  - SQLite `sessions` and `events`: hold rows per checkout. Existing rows keep working. `comments` and `rounds` stay keyed by repo and change.
+  - `server/src/index.ts`: subscriptions, file watching and lifecycle routing per checkout. The HTTP API moves to a new `server/src/app.ts`, which starts nothing when imported, so routes can be tested directly; `index.ts` keeps the listener, the WebSocket and shutdown.
+  - `server/src/worktrees.ts` (new): the worktree registry, the Build preconditions, and the board overlay.
+  - New endpoints: `POST`/`DELETE /api/worktrees` and the read-only `GET /api/worktrees/check`; `/api/changes` also lists the repo's worktrees.
+  - SQLite `sessions` and `events`: hold rows per checkout. Existing rows keep working. `comments` and `rounds` stay keyed by repo and change. A new session keeps the notices Studio logged since the agent's last activity, instead of clearing the whole transcript.
 - **Web**
   - `App.tsx` and `AgentPanel`: the tab bar.
   - `RepoRail`: the in-worktree state, **Ready to merge** and the Archive cue on the board.

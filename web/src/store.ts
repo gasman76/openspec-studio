@@ -1,8 +1,9 @@
 import { create } from 'zustand';
 import type {
-  AgentInfo, ArchivedChange, ChangeSummary, ClientMsg, GitInfo, OptionalWorkflow, SpecSummary, LifecycleAction, LoggedEvent, RepoInfo, ReviewComment, ReviewRound, RootInfo, ServerMsg, SessionState, WorkflowSchema, Workspace,
+  AgentInfo, ArchivedChange, ChangeSummary, ClientMsg, GitInfo, OptionalWorkflow, SpecSummary, LifecycleAction, LoggedEvent, RepoInfo, ReviewComment, ReviewRound, RepoWorktree, RootInfo, ServerMsg, SessionState, WorkflowSchema, Workspace,
 } from '../../shared/protocol.ts';
-import { api } from './lib/api.ts';
+import { api, type RemoveWorktreeResult } from './lib/api.ts';
+import { actionTarget, type Checkouts, checkoutName, reduceCheckouts, tabFor } from './checkouts.ts';
 
 const ls = {
   get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
@@ -27,10 +28,16 @@ interface State {
   reposLoaded: boolean;
   repos: RepoInfo[];
   repo: string | null;
+  /** agent state of every tab of the repo: the main checkout (id = repo) and each worktree */
+  checkouts: Checkouts;
+  /** the selected tab's checkout id; agent, session and events below mirror it */
+  checkout: string | null;
   agent: string;
   session: SessionState | null;
   events: LoggedEvent[];
   changes: ChangeSummary[];
+  /** the repo's worktrees, one tab each; listed until removed, also after their change is archived */
+  worktrees: RepoWorktree[];
   archived: string[];
   specs: SpecSummary[];
   /** workflow schemas OpenSpec knows about (project, user and package) */
@@ -64,8 +71,8 @@ interface State {
 
 export const useStore = create<State>(() => ({
   // defaultAgent / agent come from /api/config (the server owns DEFAULT_AGENT)
-  agents: [], defaultAgent: '', platform: '', roots: [], reposLoaded: false, repos: [], repo: null, agent: '',
-  session: null, events: [], changes: [], archived: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, bundledInstalled: false,
+  agents: [], defaultAgent: '', platform: '', roots: [], reposLoaded: false, repos: [], repo: null, checkouts: {}, checkout: null, agent: '',
+  session: null, events: [], changes: [], worktrees: [], archived: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, bundledInstalled: false,
   workflows: [], reviewInRepo: false, browse: null, git: null, changesLoaded: false, change: null, file: null, content: '',
   comments: [], rounds: [], focusComment: null, toasts: [], wsUp: false, addFolderOpen: false, doneUnseen: false,
 }));
@@ -85,15 +92,15 @@ const guard = async <T,>(p: Promise<T>): Promise<T | undefined> => { try { retur
 let ws: WebSocket | null = null;
 let retry = 0;
 let connectedOnce = false;
-const readyWaiters: (() => void)[] = [];
+const readyWaiters = new Map<string, (() => void)[]>(); // checkout id -> waiting for 'ready'
 
 function connectWs() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => {
     retry = 0;
     set({ wsUp: true });
-    const r = get().repo;
-    if (r) wsSend({ type: 'subscribe', repo: r }); // also replays the agent transcript
+    // also replays each tab's transcript
+    for (const id of Object.keys(get().checkouts)) wsSend({ type: 'subscribe', repo: id });
     // while we were offline, file changes and review updates were broadcast to no one
     // (repos first: the selected repo may be gone, and applyWorkspace then deselects it)
     if (connectedOnce) loadRepos().then(() => { if (get().repo) { loadChanges(); loadReview(); reloadFile(); } });
@@ -111,32 +118,39 @@ export function wsSend(m: ClientMsg) {
   else toast('Not connected to the studio server. Reconnecting…', 'error');
 }
 
-// The server replays at most this many events (db.ts events.list); keep the live
-// transcript to the same window so a long session doesn't slow the page down.
-const MAX_EVENTS = 2000;
-const appendEvent = (list: LoggedEvent[], e: LoggedEvent) => (list.length >= MAX_EVENTS ? [...list.slice(list.length - MAX_EVENTS + 1), e] : [...list, e]);
-
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 function onServer(m: ServerMsg) {
   if (m.type === 'error') return toast(m.message, 'error');
-  if (m.repo !== get().repo) return;
+  const { repo, checkouts, checkout } = get();
+  // the selected repo's tabs only: its main checkout and its worktrees
+  if (!repo || !checkouts[m.repo]) return;
   switch (m.type) {
     case 'session':
-      set({ session: m.session });
-      if (m.session?.status === 'ready') for (const f of readyWaiters.splice(0)) f();
-      set((s) => ({ repos: s.repos.map((r) => (r.id === m.repo ? { ...r, session: m.session } : r)) }));
+    case 'replay':
+    case 'event': {
+      const next = reduceCheckouts(checkouts, m);
+      set({ checkouts: next, ...(m.repo === checkout ? { session: next[m.repo].session, events: next[m.repo].events } : {}) });
+      if (m.type === 'session') {
+        if (m.session?.status === 'ready') for (const f of readyWaiters.get(m.repo)?.splice(0) ?? []) f();
+        if (m.repo === repo) set((s) => ({ repos: s.repos.map((r) => (r.id === m.repo ? { ...r, session: m.session } : r)) }));
+      }
+      if (m.type === 'event') {
+        if (m.entry.event.kind === 'permission' || m.entry.event.kind === 'elicitation') notifyAttention(m.repo);
+        if (m.entry.event.kind === 'turn_end') {
+          notifyTurnEnd(m.repo, m.entry.event.stopReason);
+          loadGit();
+          // a worktree's Verify or Build changes its card (Ready to merge, progress)
+          if (m.repo !== repo) loadChanges();
+        }
+      }
       break;
-    case 'replay': set({ events: m.entries }); break;
-    case 'event':
-      set((s) => ({ events: appendEvent(s.events, m.entry) }));
-      if (m.entry.event.kind === 'permission' || m.entry.event.kind === 'elicitation') notifyAttention();
-      if (m.entry.event.kind === 'turn_end') { notifyTurnEnd(m.entry.event.stopReason); loadGit(); }
-      break;
+    }
     case 'artifacts_changed':
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => { loadChanges(); reloadFile(); }, 200);
       break;
     case 'review_changed':
+      if (m.repo !== repo) break;
       if (m.change === get().change) loadReview();
       loadChanges();
       break;
@@ -149,9 +163,13 @@ function notify(title: string, body: string, tag?: string) {
   } catch { /* ignore */ }
 }
 
-function notifyAttention() {
+/** The change of a worktree tab, else the repo's name. */
+const nameOf = (id: string) => checkoutName(get().worktrees, get().repos.find((r) => r.id === get().repo)?.name, id);
+
+function notifyAttention(id: string) {
   if (document.hasFocus()) return;
-  notify('OpenSpec Studio', 'The agent needs your decision');
+  const name = nameOf(id);
+  notify(`OpenSpec Studio${name ? ` · ${name}` : ''}`, 'The agent needs your decision', `attention:${id}`);
 }
 
 const STOP_TEXT: Record<string, string> = {
@@ -160,13 +178,13 @@ const STOP_TEXT: Record<string, string> = {
 };
 
 /** Long turns (build, review) finish while you are elsewhere: say so. */
-function notifyTurnEnd(stopReason: string) {
+function notifyTurnEnd(id: string, stopReason: string) {
   if (document.hasFocus()) return;
-  // the request this turn answered: the last "user" entry
-  const req = [...get().events].reverse().find((e) => e.event.kind === 'user')?.event;
+  // the request this turn answered: the last "user" entry of that tab
+  const req = [...(get().checkouts[id]?.events ?? [])].reverse().find((e) => e.event.kind === 'user')?.event;
   const what = req?.kind === 'user' ? (req.label ?? req.text.split('\n')[0].slice(0, 80)) : 'The agent';
-  const repo = get().repos.find((r) => r.id === get().repo)?.name;
-  notify(`${STOP_TEXT[stopReason] ?? stopReason}${repo ? ` · ${repo}` : ''}`, what, 'turn-end');
+  const name = nameOf(id);
+  notify(`${STOP_TEXT[stopReason] ?? stopReason}${name ? ` · ${name}` : ''}`, what, `turn-end:${id}`);
   set({ doneUnseen: true });
 }
 
@@ -196,7 +214,7 @@ export async function boot() {
 const applyWorkspace = (w: Workspace) => {
   set({ roots: w.roots, repos: w.repos, reposLoaded: true });
   const { repo } = get();
-  if (repo && !w.repos.some((r) => r.id === repo)) set({ repo: null, session: null, events: [], changes: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, browse: null, change: null, file: null, content: '' });
+  if (repo && !w.repos.some((r) => r.id === repo)) set({ repo: null, checkouts: {}, checkout: null, session: null, events: [], changes: [], worktrees: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, browse: null, change: null, file: null, content: '' });
 };
 
 export async function loadRepos(refresh = false) {
@@ -221,42 +239,116 @@ export async function removeRoot(path: string) {
 export function selectRepo(id: string) {
   ls.set('repo', id);
   const agent = ls.get(`agent:${id}`) || get().defaultAgent;
-  set({ repo: id, agent, session: null, events: [], changes: [], archived: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, browse: null, git: null, changesLoaded: false, change: null, file: null, content: '', comments: [], rounds: [] });
+  set({ repo: id, checkouts: { [id]: { session: null, events: [] } }, checkout: id, agent, session: null, events: [], changes: [], worktrees: [], archived: [], specs: [], schemas: [], projectSchema: null, openspecVersion: null, browse: null, git: null, changesLoaded: false, change: null, file: null, content: '', comments: [], rounds: [] });
   wsSend({ type: 'subscribe', repo: id });
   loadChanges();
 }
 
+/**
+ * Show a tab: its agent, session and transcript. A worktree tab's session is not
+ * started with the repo; opening the tab resumes it (unless `start` is false).
+ */
+export function selectCheckout(id: string, { start = true } = {}) {
+  const { repo, checkouts, checkout } = get();
+  const c = checkouts[id];
+  if (!repo || !c || id === checkout) return;
+  set({ checkout: id, agent: ls.get(`agent:${id}`) || get().defaultAgent, session: c.session, events: c.events });
+  if (start && id !== repo && !c.session) startAgent(true);
+}
+
+/** Follow every tab of the repo: subscribe to new worktrees, drop removed ones. */
+function syncCheckouts() {
+  const { repo, worktrees, checkouts, checkout } = get();
+  if (!repo) return;
+  const want = [repo, ...worktrees.map((t) => t.id)];
+  const next: Checkouts = {};
+  for (const id of want) {
+    next[id] = checkouts[id] ?? { session: null, events: [] };
+    if (!checkouts[id]) wsSend({ type: 'subscribe', repo: id });
+  }
+  if (want.length === Object.keys(checkouts).length && want.every((id) => checkouts[id])) return;
+  set({ checkouts: next });
+  if (checkout && !next[checkout]) { set({ checkout: null }); selectCheckout(repo); }
+}
+
 export function setAgent(agent: string) {
-  const r = get().repo;
-  if (r) ls.set(`agent:${r}`, agent);
+  const id = get().checkout;
+  if (id) ls.set(`agent:${id}`, agent);
   set({ agent });
 }
 
 export function startAgent(resume = true) {
   askNotificationPermission();
-  const { repo, agent } = get();
-  if (repo) wsSend({ type: 'start', repo, agent, resume });
+  const { checkout, agent } = get();
+  if (checkout) wsSend({ type: 'start', repo: checkout, agent, resume });
 }
-export const stopAgent = () => { const r = get().repo; if (r) wsSend({ type: 'stop', repo: r }); };
-export const cancelTurn = () => { const r = get().repo; if (r) wsSend({ type: 'cancel', repo: r }); };
-export const sendPrompt = (text: string) => { const r = get().repo; if (r && text.trim()) wsSend({ type: 'prompt', repo: r, text }); };
+export const stopAgent = () => { const id = get().checkout; if (id) wsSend({ type: 'stop', repo: id }); };
+export const cancelTurn = () => { const id = get().checkout; if (id) wsSend({ type: 'cancel', repo: id }); };
+export const sendPrompt = (text: string) => { const id = get().checkout; if (id && text.trim()) wsSend({ type: 'prompt', repo: id, text }); };
 
-/** Start the agent if needed and wait until it can take a prompt. */
+/** Start the selected tab's agent if needed and wait until it can take a prompt. */
 export function ensureAgent(): Promise<boolean> {
-  const s = get().session;
+  const { session: s, checkout } = get();
+  if (!checkout) return Promise.resolve(false);
   if (s?.status === 'ready') return Promise.resolve(true);
   if (s?.status === 'busy') { toast('The agent is still working. Wait for it or press Stop.', 'error'); return Promise.resolve(false); }
   if (!s || s.status === 'exited' || s.status === 'error') startAgent();
   return new Promise((resolve) => {
     const t = setTimeout(() => { toast('The agent did not become ready', 'error'); resolve(false); }, 90_000);
-    readyWaiters.push(() => { clearTimeout(t); resolve(true); });
+    if (!readyWaiters.has(checkout)) readyWaiters.set(checkout, []);
+    readyWaiters.get(checkout)!.push(() => { clearTimeout(t); resolve(true); });
   });
 }
 
+/**
+ * A lifecycle step, run in the tab it belongs to (see actionTarget): Build and Verify
+ * of a change in a worktree there, repo-level steps in the main tab. That tab is shown.
+ */
 export async function runAction(action: LifecycleAction, change?: string, text?: string, schema?: string) {
+  const { repo, changes, checkout } = get();
+  if (!repo) return;
+  const id = actionTarget(changes, repo, checkout, action, change);
+  selectCheckout(id, { start: false });
+  if (!(await ensureAgent())) return;
+  await guard(api.action(id, action, change, text, schema));
+}
+
+/** Where Archive for `change` would run now; the archive dialog warns off the base branch. */
+export const archiveTarget = (change: string) => {
+  const { repo, changes, checkout } = get();
+  return repo ? actionTarget(changes, repo, checkout, 'archive', change) : null;
+};
+
+// ---- worktrees -------------------------------------------------------------------
+
+/**
+ * Build in worktree: create `.worktrees/<change>` (the server checks and logs),
+ * open its tab with the main tab's agent, and start the Build there.
+ */
+export async function buildInWorktree(change: string): Promise<boolean> {
+  const { repo, checkout, agent } = get();
+  if (!repo) return false;
+  const mainAgent = checkout === repo ? agent : ls.get(`agent:${repo}`) || get().defaultAgent;
+  const r = await guard(api.createWorktree(repo, change));
+  if (!r) return false;
+  ls.set(`agent:${r.id}`, mainAgent);
+  await loadChanges();
+  if (!get().checkouts[r.id]) return false;
+  selectCheckout(r.id, { start: false });
+  if (await ensureAgent()) await guard(api.action(r.id, 'apply', change));
+  return true;
+}
+
+/** Remove a change's worktree (never forced); the tab closes once git has removed it. */
+export async function removeWorktree(change: string, deleteBranch: boolean): Promise<RemoveWorktreeResult | undefined> {
   const repo = get().repo;
-  if (!repo || !(await ensureAgent())) return;
-  await guard(api.action(repo, action, change, text, schema));
+  if (!repo) return undefined;
+  const r = await guard(api.removeWorktree(repo, change, deleteBranch));
+  if (r?.ok) {
+    toast(r.branch && !r.branch.ok ? `Removed the worktree of ${change}; git kept the branch change/${change}.` : `Removed the worktree of ${change}`);
+    await loadChanges();
+  }
+  return r;
 }
 
 // ---- workflow schemas ------------------------------------------------------------
@@ -336,9 +428,10 @@ export async function loadChanges() {
   const r = await guard(api.changes(repo));
   if (!r || get().repo !== repo) return;
   set({
-    changes: r.active, archived: r.archived, specs: r.specs, workflows: r.workflows, reviewInRepo: r.reviewInRepo,
+    changes: r.active, worktrees: r.worktrees, archived: r.archived, specs: r.specs, workflows: r.workflows, reviewInRepo: r.reviewInRepo,
     schemas: r.schemas, projectSchema: r.projectSchema, openspecVersion: r.openspecVersion, bundledInstalled: r.bundledInstalled, changesLoaded: true,
   });
+  syncCheckouts();
   const { browse } = get();
   if (browse?.kind === 'spec' && !r.specs.some((x) => x.name === browse.name)) set({ browse: null, content: '' });
   if (browse?.kind === 'archived' && !r.archived.includes(browse.name)) set({ browse: null, content: '' });
@@ -383,7 +476,10 @@ export async function commitChange(files: string[], message: string): Promise<bo
 }
 
 export async function openChange(name: string, file?: string) {
-  const c = get().changes.find((x) => x.name === name);
+  const { changes, repo } = get();
+  const c = changes.find((x) => x.name === name);
+  // a change building in a worktree opens in its tab; any other in the main tab
+  if (repo) selectCheckout(tabFor(changes, repo, name));
   set({ browse: null, change: name, file: file ?? c?.files[0] ?? null, content: '', focusComment: null });
   await Promise.all([reloadFile(), loadReview(), loadGit()]);
   // a human's TODO markers may have turned into task progress since the last look
@@ -470,16 +566,16 @@ export const review = {
 };
 
 export function answerPermission(id: string, optionId: string | null, label: string) {
-  const r = get().repo;
-  if (r) wsSend({ type: 'permission', repo: r, id, optionId, label });
+  const c = get().checkout;
+  if (c) wsSend({ type: 'permission', repo: c, id, optionId, label });
 }
 export function answerElicitation(id: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
-  const r = get().repo;
-  if (r) wsSend({ type: 'elicitation', repo: r, id, action, content });
+  const c = get().checkout;
+  if (c) wsSend({ type: 'elicitation', repo: c, id, action, content });
 }
 export function setConfig(configId: string, value: string | boolean) {
-  const r = get().repo;
-  if (r) wsSend({ type: 'set_config', repo: r, configId, value });
+  const c = get().checkout;
+  if (c) wsSend({ type: 'set_config', repo: c, configId, value });
 }
 
 export function setTheme(t: 'light' | 'dark' | 'system') {

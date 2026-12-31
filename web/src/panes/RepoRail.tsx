@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Archive, Check, ChevronDown, ChevronRight, Compass, Download, FolderGit2, GitBranch, GitMerge, Layers, MessageSquare, MoreHorizontal, Pencil, Play,
-  Plus, RefreshCw, Search, Sparkles, Eye, FolderPlus, X, BookOpen, ShieldAlert, ShieldCheck,
+  Plus, RefreshCw, Search, Sparkles, Eye, FolderPlus, X, BookOpen, ShieldAlert, ShieldCheck, AlertTriangle, PanelRight,
 } from 'lucide-react';
 import type { ChangeStage, ChangeSummary, RepoInfo } from '../../../shared/protocol.ts';
-import { loadRepos, openAddFolder, openArchived, openChange, openSpec, setReviewInRepo, removeRoot, runAction, selectRepo, useStore, defaultSchema, installWorkflowSchemas, setDefaultSchema } from '../store.ts';
+import { archiveTarget, loadRepos, openAddFolder, openArchived, openChange, openSpec, selectCheckout, setReviewInRepo, removeRoot, runAction, selectRepo, useStore, defaultSchema, installWorkflowSchemas, setDefaultSchema } from '../store.ts';
+import { archiveNeedsWarning } from '../checkouts.ts';
+import { BuildInWorktreeButton, BuildInWorktreeDialog } from './Worktrees.tsx';
 import { issueCounts } from '../review/ValidationPanel.tsx';
 import { Badge, Button, Chip, cx, Dialog, IconButton, Menu, MenuItem, timeAgo, useDismiss } from '../lib/ui.tsx';
 
@@ -126,6 +128,11 @@ function ArtifactChips({ c }: { c: ChangeSummary }) {
 }
 
 function primaryAction(c: ChangeSummary): { label: string; icon: typeof Play; run: () => void } {
+  // in a worktree, Build and Verify run only in its tab; once merged, Archive runs in the main tab
+  if (c.worktree && !c.worktree.merged) return { label: 'Open worktree tab', icon: PanelRight, run: () => openChange(c.name) };
+  if (c.worktree?.merged) {
+    return { label: `Archive on ${c.worktree.base}`, icon: Archive, run: () => { const repo = useStore.getState().repo; if (repo) selectCheckout(repo); confirmArchive(c.name); } };
+  }
   switch (c.stage) {
     case 'draft': return { label: 'Continue', icon: Pencil, run: () => runAction('update', c.name, 'Continue creating the missing planning artifacts.') };
     case 'review': return { label: 'Review', icon: Eye, run: () => openChange(c.name) };
@@ -153,6 +160,24 @@ function ValidationMark({ c }: { c: ChangeSummary }) {
 }
 
 let confirmArchive: (name: string) => void = () => {};
+let openBuildInWorktree: (name: string) => void = () => {};
+
+/** A card building in a worktree: where, and whether it is ready to merge or merged. */
+function WorktreeLine({ c }: { c: ChangeSummary }) {
+  const w = c.worktree!;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+      {w.status === 'missing'
+        ? <span title={`git no longer lists .worktrees/${c.name}`}><Badge tone="bad"><AlertTriangle size={10} /> worktree missing</Badge></span>
+        : <span title={`Building in .worktrees/${c.name} on change/${c.name}; progress is read from there`}><Badge tone="info"><GitBranch size={10} /> in worktree</Badge></span>}
+      {w.merged ? <Badge tone="ok"><Check size={10} strokeWidth={3} /> merged into {w.base}</Badge>
+        : w.verifiedAt ? <>
+          <Badge tone="ok"><GitMerge size={10} /> Ready to merge</Badge>
+          <span className="text-muted" title={`Studio looks for the merge in your local ${w.base} only; it never fetches`}>merged on the remote? Update {w.base} locally</span>
+        </> : null}
+    </div>
+  );
+}
 
 function ChangeCard({ c }: { c: ChangeSummary }) {
   const active = useStore((s) => s.change === c.name);
@@ -178,7 +203,8 @@ function ChangeCard({ c }: { c: ChangeSummary }) {
               <MenuItem icon={<Eye />} onClick={() => { openChange(c.name); close(); }}>Open for review</MenuItem>
               <MenuItem icon={<Compass />} disabled={busy} onClick={() => { runAction('explore', undefined, `the change "${c.name}"`); close(); }}>Explore with agent</MenuItem>
               <MenuItem icon={<Sparkles />} disabled={busy} onClick={() => { runAction('update', c.name); close(); }}>Check coherence</MenuItem>
-              <MenuItem icon={<Play />} disabled={busy} onClick={() => { runAction('apply', c.name); close(); }}>{c.handoff ? 'Write hints' : 'Build (apply)'}</MenuItem>
+              <MenuItem icon={<Play />} disabled={busy && !c.worktree} onClick={() => { runAction('apply', c.name); close(); }}>{c.handoff ? 'Write hints' : 'Build (apply)'}{c.worktree ? ' in its tab' : ''}</MenuItem>
+              {!c.worktree && <MenuItem icon={<FolderGit2 />} onClick={() => { openBuildInWorktree(c.name); close(); }}>Build in worktree…</MenuItem>}
               <MenuItem icon={<ShieldCheck />} disabled={busy || !hasVerify} hint={hasVerify ? undefined : 'not installed'}
                 onClick={() => { runAction('verify', c.name); close(); }}>Verify implementation</MenuItem>
               <MenuItem icon={<GitMerge />} disabled={busy} onClick={() => { runAction('sync', c.name); close(); }}>Sync specs</MenuItem>
@@ -188,6 +214,7 @@ function ChangeCard({ c }: { c: ChangeSummary }) {
         </div>
       </div>
       <div className="mt-2"><ArtifactChips c={c} /></div>
+      {c.worktree && <WorktreeLine c={c} />}
       {c.handoff && (
         <div className="mt-1 text-[11px] text-warn" title="This change uses a handoff schema: apply writes TODO markers in the code; you implement them and flip open to done">
           Handoff · agent leaves TODO hints, you write the code
@@ -209,9 +236,10 @@ function ChangeCard({ c }: { c: ChangeSummary }) {
             <Button size="sm" className="flex-1" disabled={busy} onClick={() => runAction('verify', c.name)}
               title="Ask the agent to check the code against the specs, tasks and design before archiving"><ShieldCheck size={13} /> Verify</Button>
           )}
-          <Button size="sm" variant={c.stage === 'review' ? 'secondary' : 'primary'} className="flex-1" disabled={busy && c.stage !== 'review'} onClick={p.run}>
+          <Button size="sm" variant={c.stage === 'review' ? 'secondary' : 'primary'} className="flex-1" disabled={busy && c.stage !== 'review' && !c.worktree} onClick={p.run}>
             <p.icon size={13} /> {p.label}
           </Button>
+          {c.stage === 'ready' && !c.worktree && <BuildInWorktreeButton c={c} onOpen={openBuildInWorktree} />}
         </div>
       </div>
     </div>
@@ -295,12 +323,28 @@ function NewChangeDialog({ open, onClose }: { open: boolean; onClose: () => void
 
 function ArchiveDialog({ name, onClose }: { name: string | null; onClose: () => void }) {
   const hasVerify = useStore((s) => s.workflows.includes('verify'));
+  const repo = useStore((s) => s.repo);
+  const git = useStore((s) => s.git);
+  useStore((s) => s.checkout); // the target follows the selected tab
+  const target = name ? archiveTarget(name) : null;
+  const warn = !!name && !!repo && !!target && archiveNeedsWarning(target, repo, git);
   return (
     <Dialog open={!!name} onClose={onClose} title="Archive change"
       footer={<>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button variant="primary" onClick={() => { runAction('archive', name!); onClose(); }}><Archive size={14} /> Archive</Button>
+        <Button variant={warn ? 'danger' : 'primary'} onClick={() => { runAction('archive', name!); onClose(); }}><Archive size={14} /> {warn ? 'Archive anyway' : 'Archive'}</Button>
       </>}>
+      {warn && (
+        <div className="mb-3 flex items-start gap-2 rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-[12.5px]">
+          <AlertTriangle size={15} className="mt-px shrink-0 text-warn" />
+          <span>
+            {target !== repo
+              ? <>This would archive <b>{name}</b> in its worktree, on <b className="font-mono">change/{name}</b>.</>
+              : <>The main checkout is on <b className="font-mono">{git?.branch ?? 'a detached HEAD'}</b>, not on {git?.base ? <b className="font-mono">{git.base}</b> : 'the base branch'}.</>}
+            {' '}Archive belongs on the base branch after the merge: archiving updates <code className="font-mono">openspec/specs/</code>, and changes archived on separate branches conflict there. Merge first, then archive on the base branch.
+          </span>
+        </div>
+      )}
       <p className="text-[13.5px] text-fg-2">
         The agent checks that <b className="text-fg">{name}</b> is complete, merges its delta specs into the main specs, and moves it to
         <code className="mx-1 rounded bg-surface-2 px-1 font-mono text-xs">openspec/changes/archive/</code>.
@@ -315,12 +359,15 @@ function ArchiveDialog({ name, onClose }: { name: string | null; onClose: () => 
 }
 
 export function RepoRail() {
-  const { changes, archived, specs, browse, repo, repos, changesLoaded, openspecVersion } = useStore();
+  const { changes, archived, specs, browse, repo, repos, changesLoaded, openspecVersion, checkout } = useStore();
+  const inWorktreeTab = !!repo && checkout !== repo;
   const [newOpen, setNewOpen] = useState(false);
   const [archiveName, setArchiveName] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showSpecs, setShowSpecs] = useState(false);
   confirmArchive = setArchiveName;
+  const [buildWt, setBuildWt] = useState<string | null>(null);
+  openBuildInWorktree = setBuildWt;
   const [filter, setFilter] = useState('');
   // newest first within a stage; the filter matches the change name
   const grouped = useMemo(() => {
@@ -346,9 +393,12 @@ export function RepoRail() {
               OpenSpec {openspecVersion} · 2.x required. Run <code className="font-mono">npm i -g @fission-ai/openspec@latest</code>.
             </div>
           )}
-          <div className="px-3 pb-2">
-            <Button variant="primary" size="lg" className="w-full" onClick={() => setNewOpen(true)}><Plus size={16} /> New change</Button>
-          </div>
+          {/* drafting happens in the main tab; a worktree tab only builds */}
+          {!inWorktreeTab && (
+            <div className="px-3 pb-2">
+              <Button variant="primary" size="lg" className="w-full" onClick={() => setNewOpen(true)}><Plus size={16} /> New change</Button>
+            </div>
+          )}
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3 pb-14 pt-1">
             {!changesLoaded && [0, 1].map((i) => <div key={i} className="h-28 animate-pulse rounded-xl border border-line bg-surface" />)}
             {changesLoaded && !changes.length && <div className="px-2 py-6 text-center text-xs text-muted">No active changes yet.</div>}
@@ -418,6 +468,7 @@ export function RepoRail() {
       )}
       <NewChangeDialog open={newOpen} onClose={() => setNewOpen(false)} />
       <ArchiveDialog name={archiveName} onClose={() => setArchiveName(null)} />
+      <BuildInWorktreeDialog change={buildWt} onClose={() => setBuildWt(null)} />
     </nav>
   );
 }

@@ -23,6 +23,10 @@ db.exec(`
     json TEXT NOT NULL, snapshot TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS rounds_by_change ON rounds (repo, change, created_at);
+  CREATE TABLE IF NOT EXISTS worktrees (
+    repo TEXT NOT NULL, change TEXT NOT NULL, path TEXT NOT NULL, base TEXT NOT NULL,
+    created_at TEXT NOT NULL, verified_at TEXT, PRIMARY KEY (repo, change)
+  );
 `);
 
 // ---- sessions ---------------------------------------------------------------
@@ -38,6 +42,39 @@ export const sessions = {
   },
   clear(repo: string, agent: string) {
     db.prepare('DELETE FROM sessions WHERE repo = ? AND agent = ?').run(repo, agent);
+  },
+  /** every agent's session of a checkout (its tab is gone) */
+  clearAll(repo: string) {
+    db.prepare('DELETE FROM sessions WHERE repo = ?').run(repo);
+  },
+};
+
+// ---- worktrees: what git doesn't record about a change's worktree --------------
+export interface WorktreeRow { repo: string; change: string; path: string; base: string; createdAt: string; verifiedAt: string | null }
+const toRow = (r: any): WorktreeRow => ({ repo: r.repo, change: r.change, path: r.path, base: r.base, createdAt: r.created_at, verifiedAt: r.verified_at ?? null });
+
+export const worktrees = {
+  list(repo: string): WorktreeRow[] {
+    return (db.prepare('SELECT * FROM worktrees WHERE repo = ? ORDER BY created_at').all(repo) as any[]).map(toRow);
+  },
+  get(repo: string, change: string): WorktreeRow | null {
+    const r = db.prepare('SELECT * FROM worktrees WHERE repo = ? AND change = ?').get(repo, change);
+    return r ? toRow(r) : null;
+  },
+  byPath(p: string): WorktreeRow | null {
+    const r = db.prepare('SELECT * FROM worktrees WHERE path = ?').get(p);
+    return r ? toRow(r) : null;
+  },
+  put(w: WorktreeRow) {
+    db.prepare(`INSERT INTO worktrees VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (repo, change) DO UPDATE SET path = excluded.path, base = excluded.base, created_at = excluded.created_at, verified_at = excluded.verified_at`)
+      .run(w.repo, w.change, w.path, w.base, w.createdAt, w.verifiedAt);
+  },
+  setVerified(repo: string, change: string, at: string | null) {
+    db.prepare('UPDATE worktrees SET verified_at = ? WHERE repo = ? AND change = ?').run(at, repo, change);
+  },
+  delete(repo: string, change: string) {
+    db.prepare('DELETE FROM worktrees WHERE repo = ? AND change = ?').run(repo, change);
   },
 };
 
@@ -57,6 +94,14 @@ export const events = {
   },
   clear(repo: string) {
     db.prepare('DELETE FROM events WHERE repo = ?').run(repo);
+  },
+  /**
+   * A new session's transcript: drop the previous session's turns, but keep what Studio
+   * logged since the agent last did anything (e.g. git steps taken while it was idle).
+   */
+  clearTranscript(repo: string) {
+    db.prepare(`DELETE FROM events WHERE repo = ? AND seq <= (
+      SELECT COALESCE(MAX(seq), 0) FROM events WHERE repo = ? AND json_extract(json, '$.kind') <> 'notice')`).run(repo, repo);
   },
 };
 

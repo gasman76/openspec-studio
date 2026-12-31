@@ -6,7 +6,7 @@ import { boot, initialTheme, setTheme, toast, useStore } from './store.ts';
 import { cx, IconButton } from './lib/ui.tsx';
 import { RepoRail } from './panes/RepoRail.tsx';
 import { DocReview } from './panes/DocReview.tsx';
-import { AgentPanel } from './panes/AgentPanel.tsx';
+import { AgentColumn } from './panes/Worktrees.tsx';
 import { AddFolderDialog } from './panes/Folders.tsx';
 import { ErrorBoundary } from './lib/ErrorBoundary.tsx';
 import { clampAgentWidth, ColumnResizer, readAgentWidth, saveAgentWidth } from './panes/ColumnResizer.tsx';
@@ -85,7 +85,7 @@ export function App() {
       <ErrorBoundary name="Review" resetKey={`${repo}|${change}`}><DocReview /></ErrorBoundary>
       {/* h-full + min-h-0: the chat scrolls inside its column; a long transcript must not grow the grid row */}
       <div className="relative h-full min-h-0 min-w-0">
-        <ErrorBoundary name="Agent panel" resetKey={repo}><AgentPanel /></ErrorBoundary>
+        <ErrorBoundary name="Agent panel" resetKey={repo}><AgentColumn /></ErrorBoundary>
         <ColumnResizer width={agentW ?? defaultAgentWidth()}
           onChange={(w) => chooseWidth(w)} onReset={() => chooseWidth(null)} railWidth={() => railFor(window.innerWidth)} />
       </div>

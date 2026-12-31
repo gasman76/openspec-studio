@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-tasks-data-'));
 process.env.STUDIO_DATA = DATA;
-const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-tasks-'));
+// the real path: the fake CLI reports $PWD, which resolves symlinks (macOS: /var -> /private/var)
+const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'studio-tasks-')));
 const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-tasks-bin-'));
 const bin = path.join(binDir, 'openspec');
 // the CLI is always run with the repo as cwd, so $PWD is the repo

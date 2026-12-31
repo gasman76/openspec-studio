@@ -1,4 +1,4 @@
-import type { AgentInfo, ArchivedChange, BrowseResult, ChangeSummary, OptionalWorkflow, SchemasInstall, SpecSummary, LifecycleAction, ReviewComment, ReviewRound, Anchor, CommentKind, GitInfo, TaskSync, UpdateInfo, WorkflowSchema, Workspace } from '../../../shared/protocol.ts';
+import type { AgentInfo, ArchivedChange, BrowseResult, ChangeSummary, OptionalWorkflow, SchemasInstall, SpecSummary, LifecycleAction, ReviewComment, ReviewRound, Anchor, CommentKind, GitInfo, GitPendingFile, RepoWorktree, TaskSync, UpdateInfo, WorkflowSchema, Workspace } from '../../../shared/protocol.ts';
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, {
@@ -28,7 +28,7 @@ export const api = {
   changes: (repo: string) => req<{
     active: ChangeSummary[]; archived: string[]; specs: SpecSummary[]; workflows: OptionalWorkflow[];
     reviewInRepo: boolean; schemas: WorkflowSchema[]; projectSchema: string | null; openspecVersion: string | null;
-    bundledInstalled: boolean;
+    bundledInstalled: boolean; worktrees: RepoWorktree[];
   }>('GET', `/api/changes?${q({ repo })}`),
   archived: (repo: string, name: string) => req<ArchivedChange>('GET', `/api/archived?${q({ repo, name })}`),
   settings: (repo: string, reviewInRepo: boolean) => req<{ reviewInRepo: boolean }>('POST', '/api/settings', { repo, reviewInRepo }),
@@ -45,4 +45,16 @@ export const api = {
   deleteComment: (id: string) => req<{ ok: true }>('DELETE', `/api/comments/${id}`),
   sendReview: (repo: string, change: string) => req<ReviewRound>('POST', '/api/review/send', { repo, change }),
   closeRound: (repo: string, change: string) => req<{ ok: true }>('POST', '/api/review/close', { repo, change }),
+  checkWorktree: (repo: string, change: string) => req<{ blocker: string | null; needsExclude: boolean }>('GET', `/api/worktrees/check?${q({ repo, change })}`),
+  createWorktree: (repo: string, change: string) => req<{ id: string }>('POST', '/api/worktrees', { repo, change }),
+  /** a refusal is an answer here, not an error: it carries the files that keep the worktree */
+  async removeWorktree(repo: string, change: string, deleteBranch: boolean): Promise<RemoveWorktreeResult> {
+    const r = await fetch('/api/worktrees', { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ repo, change, deleteBranch }) });
+    const data = await r.json().catch(() => ({}));
+    return r.ok ? { ok: true, branch: data.branch } : { ok: false, error: data.error || `${r.status} ${r.statusText}`, dirty: data.dirty ?? [] };
+  },
 };
+
+export type RemoveWorktreeResult =
+  | { ok: true; branch?: { ok: boolean; output: string } }
+  | { ok: false; error: string; dirty: GitPendingFile[] };

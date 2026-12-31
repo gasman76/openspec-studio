@@ -24,6 +24,7 @@ export const actionBody = z.object({
 export const changeBody = z.object({ repo, change: z.string() });
 export const retargetBody = z.object({ repo, change: z.string(), schema: z.string().min(1).max(120) });
 export const installSchemasBody = z.object({ repo, force: z.boolean().optional() });
+export const removeWorktreeBody = z.object({ repo, change: z.string(), deleteBranch: z.boolean().optional() });
 export const gitBranchBody = z.object({ repo, change: z.string() });
 /** an active change, or an archived one (its folder name under changes/archive) */
 export const gitCommitBody = z.object({

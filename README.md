@@ -67,6 +67,8 @@ Without Studio, all of this happens through slash commands typed into an agent's
   writes. Permission requests and questions appear as cards you answer with a click.
 - **Branches and commits, on request.** The current branch is always in view, with a warning on `main`; one click
   creates a branch for the change, another commits exactly its files. Studio never touches git otherwise.
+- **Build in a worktree.** A change can build in its own git worktree, with its own agent tab, while you draft the
+  next change on `main` or build another one in parallel (see [Building in a worktree](#building-in-a-worktree)).
 - **Nothing lost on reload.** The server owns the agent session, the event log, comments and review rounds, so you can
   close the tab, reload, or come back later.
 
@@ -263,7 +265,8 @@ with ✓/✗ and each file, so "all tests pass" is something you can check, not 
 When all tasks are done the change moves to **Done**. **Archive** opens a confirmation: the agent checks that the change
 is complete, merges its delta specs into the main specs and moves the folder to `openspec/changes/archive/`. Use **Sync
 specs** from the ⋯ menu to merge the specs without archiving. Archived changes are listed under **Archived** at the
-bottom of the rail.
+bottom of the rail. Working on a branch per change? Merge it first and archive on the base branch (see
+[Branches and commits](#branches-and-commits)); elsewhere Studio warns before archiving.
 
 <img src="docs/archive-dialog.png" alt="The Archive confirmation" width="49%"> <img src="docs/agent-question.png" alt="During archive the agent asks how to sync the specs" width="49%">
 
@@ -460,18 +463,59 @@ commit it. It shows where you are and offers two actions, each one a button you 
 - Both wait while the agent is working, and both are logged in the agent panel. Code is committed the usual way, from
   your git client (or ask the agent).
 
-A branch per change works well:
+A branch per change works well. Merge first, then archive on the base branch:
 
 | step | where | commit |
 |---|---|---|
-| 1. New change on `main`, then **Create branch change/&lt;name&gt;** (or branch first in git) | Studio | |
+| 1. New change on `main`, then **Create branch change/&lt;name&gt;** (or branch first in git; or skip to [Build in worktree](#building-in-a-worktree)) | Studio | |
 | 2. Review until it reads right | Studio | **Commit** the change: proposal, specs, design, tasks |
 | 3. **Build it** | Studio | your code, from your git client |
-| 4. **Verify**, **Archive**, then open the archived change | Studio | **Commit** the archive |
-| 5. Rebase on `main`, open the PR, merge | git | |
+| 4. **Verify** | Studio | |
+| 5. Open the PR and merge; update `main` locally | git | |
+| 6. On `main`: **Archive**, then open the archived change | Studio | **Commit** the archive |
 
-Archiving on the branch, before merging, puts the code and the main spec update in the same PR. Two changes that touch
-the same main spec conflict in `openspec/specs/` at archive time, so archive last, after rebasing.
+Archive never on a change's branch or in a worktree: archiving updates the main specs in `openspec/specs/`, and changes
+archived on separate branches conflict there. Starting Archive anywhere other than the base branch shows a warning you
+have to confirm (**Archive anyway**); on the base branch it runs as before.
+
+### Building in a worktree
+**In worktree**, next to **Build it** on a change that is ready to build (also **Build in worktree…** in any change's ⋯
+menu), builds the change in its own git worktree with
+its own agent session, so `main` stays free: draft the next change in the main tab while this one builds, or build
+several changes side by side.
+
+- **When it is offered.** The main checkout must be on the base branch, the change's files must be committed (a worktree
+  starts from the last commit), and neither the branch `change/<name>` nor the folder `.worktrees/<name>` may exist yet.
+  Otherwise the button is disabled and its tooltip says why. It needs git 2.17 or later (`git worktree remove`).
+- **What it does**, after you confirm the steps it lists: adds `.worktrees/` to `.git/info/exclude` the first time
+  (local to your clone, never committed; `.gitignore` is not touched), then runs
+  `git worktree add -b change/<name> .worktrees/<name> HEAD`. Each step is logged in the main tab; if git fails,
+  Studio shows its message and does not retry.
+- **A tab per worktree.** The agent panel gets tabs: **main** plus one per worktree, named after the change. Each tab is
+  its own agent session in its own checkout, with its own transcript and agent picker; a new tab starts with the main
+  tab's agent. Sessions keep running while another tab is shown, with no limit on how many run at once. Each tab shows
+  its state: working, waiting for you, error, not started, Ready to merge, merged. Notifications name the change.
+- **The dependency hint.** Build in a worktree tab tells the agent it is in a fresh worktree and should install the
+  project's dependencies before running tests. Ignored files such as `.env` and `node_modules` are not copied.
+- **While it builds**, the change's card says *in worktree* and shows task progress from the worktree's `tasks.md`.
+  Opening the change selects its tab, and its Build and Verify run only there (Studio refuses them in the main checkout).
+  New change, review rounds, Create branch and Commit stay in the main tab; commit the worktree's code and `tasks.md`
+  from your git client.
+- **Ready to merge.** When Verify finishes in the tab, the tab and the card show **Ready to merge**. Merge
+  `change/<name>` with your git tools or a pull request; Studio never merges, fetches, pulls or pushes. It looks for the
+  merge in your local base branch only (merge commits, fast-forwards, squash and rebase merges), so after merging on the
+  remote, update the base branch locally. Once it sees the merge, the card offers **Archive on &lt;base&gt;**, in the main tab.
+- **Remove worktree** is in each tab's menu, and shown prominently once the branch is merged. It stops the tab's agent
+  and runs `git worktree remove` without `--force`: if files are modified or untracked, git refuses, Studio lists them,
+  and the tab and its session stay. Only after the removal succeeds are the tab's transcript and session deleted.
+  Review rounds and comments are not affected. When the branch is merged, a checkbox also deletes `change/<name>` with
+  `git branch -d`; after a squash merge git refuses, and Studio shows its message. A worktree whose folder you deleted
+  by hand shows as missing, and Remove then prunes git's record of it.
+- **Worktrees made by hand** are picked up when they follow the same layout: `.worktrees/<name>` on `change/<name>`.
+- **Tools in the main checkout** may scan `.worktrees/` (a second copy of your code). Exclude it where needed, e.g.
+  `"exclude": [".worktrees"]` in `tsconfig.json`, `files.includes: ["**", "!.worktrees"]` in `biome.json`,
+  `exclude: ['.worktrees/**', ...configDefaults.exclude]` in Vitest, or `--glob '!.worktrees'` for ripgrep. Studio does
+  not edit your tool config. The main tab's agent can still read `.worktrees/`; it rarely has a reason to.
 
 What to commit: `openspec/specs/`, the change folders (`openspec/changes/<change>/`) and `openspec/changes/archive/`;
 the shared workflow skills `openspec init` installs (e.g. `.agents/skills/`) so teammates get the same
@@ -571,12 +615,12 @@ totals of the current session.
 ### What Studio writes, and where
 | place | content |
 |---|---|
-| `~/.openspec-studio/studio.db` | agent session ids (for resume), the event log, comments, review rounds with snapshots and diffs |
+| `~/.openspec-studio/studio.db` | agent session ids (for resume), the event log, comments, review rounds with snapshots and diffs, and per worktree its base branch and last Verify |
 | `~/.openspec-studio/config.json` | the folders you added |
 | `~/.openspec-studio/agents.json` | your custom agents (optional, you write it) |
 | `~/.openspec-studio/update-check.json` | the newest version on npm and when it was checked (once a day) |
 | your machine's schema folder | the bundled workflow schemas, when you install them (**New change → ⟳**) |
-| your repo | Nothing by default. With **Keep review history** on: `.studio-review.json` in each reviewed change folder. For a hybrid change, Studio ticks `tasks.md` from the TODO markers. `openspec init` (when you click Initialize) and the agent write there too. Git changes only when you click **Create branch** or **Commit**. |
+| your repo | Nothing by default. With **Keep review history** on: `.studio-review.json` in each reviewed change folder. For a hybrid change, Studio ticks `tasks.md` from the TODO markers. `openspec init` (when you click Initialize) and the agent write there too. Git changes only when you click **Create branch**, **Commit**, **Build in worktree** (`.git/info/exclude`, `.worktrees/<name>` on `change/<name>`) or **Remove worktree**. |
 
 ### Limits
 - Files larger than 2 MB (`MAX_DOC_BYTES`) are not opened or snapshotted.

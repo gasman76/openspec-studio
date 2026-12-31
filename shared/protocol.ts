@@ -92,7 +92,26 @@ export interface ChangeSummary {
   stale: StaleArtifact[];
   /** the first unchecked task in tasks.md, e.g. "1.2 Register the route"; null when none */
   nextTask: string | null;
+  /** the change builds in its own worktree (task progress above is read from there) */
+  worktree: ChangeWorktree | null;
 }
+
+/** A change's git worktree at <repo>/.worktrees/<change>, on the branch change/<change>. */
+export interface ChangeWorktree {
+  /** its checkout id: the worktree's absolute path, used like a repo id */
+  id: string;
+  /** missing: git no longer lists it (e.g. the folder was deleted by hand) */
+  status: 'active' | 'missing';
+  /** the base branch it was created from; merges are looked for there */
+  base: string;
+  /** when a Verify turn last ended there; cleared by a new Build (Ready to merge) */
+  verifiedAt: string | null;
+  /** change/<change> is merged into the local base branch */
+  merged: boolean;
+}
+
+/** A repo's worktree and the change it builds; listed even once that change is archived on main. */
+export interface RepoWorktree extends ChangeWorktree { change: string }
 
 /** A workflow schema OpenSpec knows about (openspec schemas --json). */
 export interface WorkflowSchema {
@@ -149,6 +168,8 @@ export interface GitInfo {
   /** the branch changes should not land on directly: origin's default, else main/master */
   base: string | null;
   onBase: boolean;
+  /** this checkout is a change's worktree (GET /api/git only) */
+  worktree?: boolean;
   /** uncommitted files of the change asked about (?change= / ?archived=) */
   pending?: GitPendingFile[];
 }

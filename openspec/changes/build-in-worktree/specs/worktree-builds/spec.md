@@ -99,13 +99,17 @@ While a change has a worktree:
 - **THEN** Studio refuses it and points to the worktree tab of `foo`
 
 ### Requirement: Ready to merge after Verify
-When a Verify turn ends in a worktree tab, that tab and the change's board card SHALL show Ready to merge. A later Build turn in the same worktree SHALL clear it.
+When a Verify turn finishes successfully in a worktree tab, that tab and the change's board card SHALL show Ready to merge. A cancelled or failed Verify turn SHALL NOT. A later Build turn in the same worktree SHALL clear it.
 
 Studio SHALL NOT merge, fetch, pull or push.
 
 #### Scenario: Verify finishes
 - **WHEN** a Verify turn for `foo` ends in its worktree tab
 - **THEN** the tab and the card for `foo` show Ready to merge
+
+#### Scenario: Verify cancelled
+- **WHEN** a Verify turn for `foo` is cancelled in its worktree tab
+- **THEN** Ready to merge is not shown
 
 #### Scenario: Rebuild after Verify
 - **GIVEN** `foo` shows Ready to merge
@@ -115,7 +119,7 @@ Studio SHALL NOT merge, fetch, pull or push.
 ### Requirement: Studio detects a merged worktree branch locally
 Studio SHALL treat `change/<name>` as merged in either case:
 - its tip is an ancestor of the local base branch;
-- it has commits since it forked, and every file it changed has the same content on the local base branch.
+- it has commits since it forked, and a commit of the local base branch since that fork has every file it changed with the same content.
 
 Studio SHALL use only local refs and SHALL NOT fetch. Once the branch is merged, the main tab SHALL offer Archive and the worktree tab SHALL show Remove worktree prominently.
 
@@ -129,6 +133,12 @@ Studio SHALL use only local refs and SHALL NOT fetch. Once the branch is merged,
 - **GIVEN** the changes of `change/foo` were squash-merged into local `main` as one new commit
 - **WHEN** Studio refreshes git state
 - **THEN** `foo` counts as merged
+
+#### Scenario: Squash merge, then archived on the base branch
+- **GIVEN** the changes of `change/foo` were squash-merged into local `main`
+- **AND** `foo` was then archived on `main`, which moved `openspec/changes/foo/`
+- **WHEN** Studio refreshes git state
+- **THEN** `foo` still counts as merged
 
 #### Scenario: Merged on the remote only
 - **GIVEN** `change/foo` was merged on the remote

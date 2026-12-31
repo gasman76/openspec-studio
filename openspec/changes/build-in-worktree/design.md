@@ -83,11 +83,17 @@ The browser then opens the **worktree tab**, starts its session with the **main 
 
 `/api/action` adds one sentence to the apply prompt when `worktreeOf(id)` is set: *"You are in a fresh git worktree at .worktrees/<change>; install the project's dependencies before running tests."*
 
+A read-only `GET /api/worktrees/check { repo, change }` runs the same precondition checks and reports whether the exclude line is still missing. The **Build in worktree** button uses it to show its blocking reason, and the confirmation uses it to list only the steps that will run. The action is offered on the board card next to Build (for a change ready to build) and in every card's ⋯ menu.
+
 If git fails, the server shows the error and keeps what is already done. Example: the exclude line was written but `worktree add` failed. The exclude line is harmless, so it stays.
 - *Alternative: the browser calls `/api/git/*` steps one by one.* That splits one confirmed action into several requests that could each fail halfway. Rejected.
 
 ### D4. The board overlays progress from the worktree
 `/api/changes` for the repo adds `worktree: { id, status, verifiedAt, merged } | null` to each `ChangeSummary` that has an adopted **worktree**. For those changes, `completedTasks`, `totalTasks` and `nextTask` are read from the worktree's `tasks.md`. The parser is the one `nextTask` already uses, so the openspec CLI does not run a second time per worktree. The change's stage becomes *Building* (a new "in worktree" badge), or *Ready to merge* when `verified_at` is set. `/api/action` sets `verified_at` when a `verify` turn ends in the worktree, and clears it when an `apply` starts there. A rebuild therefore drops the state again.
+
+`/api/changes` also returns the repo's worktrees as a separate list, `worktrees: [{ change, id, status, base, verifiedAt, merged }]`. The tabs come from this list, not from the active changes, because the recommended order archives a change on the **base branch** before its worktree is removed: the change leaves the board while its tab must stay until **Remove worktree**.
+
+`verified_at` is set only when the Verify turn finishes successfully (`end_turn`); a cancelled or failed Verify leaves it unset.
 
 The browser subscribes to every **checkout id** of the selected repo: the main one plus each **worktree**. It keeps separate session state and events for each id. Its `artifacts_changed` from a worktree id refreshes the board.
 
@@ -102,13 +108,20 @@ Each tab's dot comes from its `SessionState`:
 | waiting for you | `pendingInteractions > 0` |
 | error | `status = error` |
 | Ready to merge | the D4 status |
+| merged | D6 reports the branch merged; **Remove worktree** is shown prominently |
+| missing | git no longer lists the worktree (D2); only **Remove worktree** is offered |
+| not started | no session runs for the tab |
 
 The tab's agent picker is the existing panel bound to the tab's id. Since the store keys agent choice by id, a tab keeps its own agent automatically. Notifications ("The agent needs your decision", turn end) name the tab's change.
 
 ### D6. Merge detection runs locally and needs no click
 `mergeState(repo, change)` runs on the existing `gitInfo` triggers (focus, file changes, turn ends). It returns `merged` when either of these holds:
 1. `git merge-base --is-ancestor change/<c> <base>` succeeds. This catches fast-forward and merge commits.
-2. The branch has at least one commit since its fork point (`git merge-base <base> change/<c>`), and `git diff --quiet <base> change/<c> -- <files the branch changed>` shows no difference. This catches squash and rebase merges: everything the branch changed is in the **base branch** as it is.
+2. The branch has at least one commit since its fork point (`git merge-base <base> change/<c>`), and for some commit `C` of the **base branch** since that fork point, `git diff --quiet C change/<c> -- <files the branch changed>` shows no difference. Commits are tried newest first, at most 200. This catches squash and rebase merges: at some point the **base branch** held everything the branch changed, as the branch has it. Comparing with any such commit, not only the tip, keeps the merge visible after Archive on the **base branch** moves the change's folder.
+
+A branch still at the commit it was created from counts as not merged, even though its tip is trivially an ancestor of the **base branch**. Studio finds that commit in the branch's oldest reflog entry ("Created from HEAD"). Without a reflog (`core.logAllRefUpdates` off, or entries expired after 90 days) such an empty branch would read as merged; that only enables an offer.
+
+The board asks on every refresh, so the answer is kept per worktree together with the branch's and the **base branch**'s tips, and computed again only when either moves.
 
 Only the local **base branch** ref is read. If the merge hasn't been pulled yet, it isn't detected, and the UI says *"merged on the remote? Update <base> locally"* next to **Ready to merge**.
 
@@ -124,6 +137,8 @@ When the state is `merged`, the **worktree tab** shows **Remove worktree** promi
 4. If `deleteBranch` is set and D6 reports `merged`, runs `git branch -d change/<c>`. After a squash merge git refuses, and its message is shown. The worktree is removed anyway.
 
 Each step is logged in the **main tab**, because the **worktree tab** is closing.
+
+The **main tab** may have no agent session when these steps are logged. Starting a new session used to clear a tab's whole transcript, which erased them. A new session now drops only the previous session's turns, up to the agent's last activity, and keeps the notices Studio logged after it.
 
 ### D8. Archive guard on the client, as a confirmation dialog
 Before sending `archive`, the client checks the target checkout. If it is a **worktree id**, or `gitInfo` shows `onBase = false`, a dialog explains that archiving off the **base branch** makes parallel changes conflict in `openspec/specs/`, and offers *Archive anyway*. The server doesn't block it: the user chose a warning, not a block.
@@ -151,7 +166,7 @@ Before sending `archive`, the client checks the target checkout. If it is a **wo
 - **[The main agent can still read and write `.worktrees/`, since it is inside its `cwd`]** → The sandbox is unchanged. This is documented, and agents rarely wander into hidden folders. A later change could add `.worktrees` to the main session's denied paths.
 - **[Tools in the main checkout (tsc, biome, vitest, grep) may scan `.worktrees/`]** → The README worktree section shows typical excludes. Studio doesn't edit the project's tool config.
 - **[False positive in D6 signal 2, if the base branch happens to contain identical edits]** → Signal 2 requires branch commits, and the outcome is only an *offer* (Archive or Remove), never an automatic action. A false positive costs one ignored button.
-- **[False negative in D6 when the base branch changed the same files after the merge]** → **Remove worktree** is always available from the tab menu. If this shows up in practice, add a manual "Mark as merged".
+- **[False negative in D6 for a squash or rebase merge more than 200 base commits back]** → **Remove worktree** is always available from the tab menu. If this shows up in practice, add a manual "Mark as merged".
 - **[Many parallel agents and dependency installs]** → This is by user choice. Each tab shows its own usage.
 - **[Paths as ids go out of date when a repo moves]** → This is already true for repos today. A row whose worktree git doesn't list shows as *missing* (D2), and Remove cleans it up.
 - **[Locked worktrees (`git worktree lock`)]** → `remove` refuses and git's message is shown. Studio never unlocks.
